@@ -31,6 +31,51 @@ async def test_map_preserves_order_and_limits_concurrency() -> None:
     assert max_num_active_calls == 2
 
 
+@pytest.mark.parametrize(("rate_limit", "period_seconds"), [(2, 1), ((2, 2), 2)])
+async def test_rate_limit_is_shared_between_call_and_gather(
+    rate_limit: int | tuple[int, int], period_seconds: int
+) -> None:
+    loop = asyncio.get_running_loop()
+
+    async def record_start() -> float:
+        return loop.time()
+
+    runner = AsyncBatchRunner(rate_limit=rate_limit)
+    first_start = await runner.call(record_start, task_id="first")
+    _, third_start = await runner.gather(
+        [{"func": record_start}] * 2, task_ids=["second", "third"]
+    )
+
+    # Allow for scheduling between the limiter's timestamp and record_start.
+    assert third_start - first_start >= period_seconds - 0.005
+
+
+async def test_raise_on_failure_wakes_calls_waiting_for_rate_limit() -> None:
+    failure_message = "failed on purpose"
+    started_calls = []
+
+    async def fail() -> None:
+        started_calls.append("failure")
+        await asyncio.sleep(0)
+        raise ValueError(failure_message)
+
+    async def queued() -> None:
+        started_calls.append("queued")
+
+    runner = AsyncBatchRunner(rate_limit=(1, 60))
+    with pytest.raises(ValueError, match=failure_message):
+        await asyncio.wait_for(
+            runner.gather(
+                [{"func": fail}, {"func": queued}],
+                task_ids=["failure", "queued"],
+                raise_on_failure=True,
+            ),
+            timeout=2,
+        )
+
+    assert started_calls == ["failure"]
+
+
 async def test_gather_returns_exceptions_and_records_results(tmp_path: Path) -> None:
     failure_message = "failed on purpose"
 
@@ -216,6 +261,14 @@ async def test_failed_attempt_cleanup_keeps_successes_and_unresolved_failures(
 async def test_rejects_invalid_batch_configuration() -> None:
     with pytest.raises(ValueError, match="max_concurrency must be at least 1"):
         AsyncBatchRunner(max_concurrency=0)
+
+    with pytest.raises(ValueError, match="rate_limit task count must be a positive"):
+        AsyncBatchRunner(rate_limit=0)
+
+    with pytest.raises(
+        ValueError, match="rate_limit period must be a positive integer"
+    ):
+        AsyncBatchRunner(rate_limit=(1, 0))
 
     runner = AsyncBatchRunner()
     assert list(runner.read_results_csv()) == []
