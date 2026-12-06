@@ -31,6 +31,7 @@ async def main() -> None:
     runner = AsyncBatchRunner(
         max_concurrency=2,
         results_file_path=Path("tasks.csv"),
+        rate_limit=(2, 5),  # max 2 tasks every 5 seconds
     )
     results = await runner.map(
         describe,

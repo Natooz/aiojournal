@@ -6,6 +6,7 @@ import asyncio
 import csv
 import logging
 import time
+from collections import deque
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
@@ -49,27 +50,45 @@ RESULTS_FILE_RESERVED_DICTIONARY_KEYS = frozenset(
 # TODO make possible to subclass it and add a run abstract method called instead of
 #  provided func callable
 class AsyncBatchRunner:
-    """A simple async runner that limits the number of concurrent function calls."""
+    """An async runner with concurrency and optional call rate limits."""
 
     def __init__(
         self,
         max_concurrency: int = MAX_CONCURRENCY,
         results_file_path: Path | None = None,
+        rate_limit: int | tuple[int, int] | None = None,
     ) -> None:
         """
-        Initialize the runner and its concurrency limit.
+        Initialize the runner and its limits.
 
         :param max_concurrency: Maximum number of concurrent function calls.
+            (default: 500)
         :param results_file_path: File where task results are appended, or ``None`` to
-            disable journaling.
-        :raises ValueError: If ``max_concurrency`` is less than one or an existing
-            results file has an incompatible header.
+            disable journaling. (default: ``None``)
+        :param rate_limit: Maximum callable starts per second, a pair of positive
+            integers ``(max_tasks, period_seconds)`` for a rolling window, an integer
+            for specify the maximum number of tasks run every second, or ``None`` for no
+            rate limit. (default: ``None``)
+        :raises ValueError: If limits are invalid or an existing results file has an
+            incompatible header.
         """
         if max_concurrency < 1:
             raise ValueError(_ := "max_concurrency must be at least 1")
+        max_tasks, rate_limit_period_seconds = (
+            rate_limit if isinstance(rate_limit, tuple) else (rate_limit, 1)
+        )
+        if rate_limit is not None and (
+            type(max_tasks) is not int or max_tasks < 1
+        ):
+            raise ValueError(_ := "rate_limit tasks count must be a positive integer")
+        if type(rate_limit_period_seconds) is not int or rate_limit_period_seconds < 1:
+            raise ValueError(_ := "rate_limit period must be a positive integer")
 
         self.max_concurrency = max_concurrency
         self.semaphore = asyncio.Semaphore(max_concurrency)
+        self._max_tasks = max_tasks
+        self._rate_limit_period_seconds = rate_limit_period_seconds
+        self._tasks_start_times: deque[float] = deque()
         self._tasks = set()
         self.results_file_path = results_file_path
         self.csv_lock = asyncio.Lock()  # Lock to prevent concurrent writes to CSV
@@ -296,7 +315,7 @@ class AsyncBatchRunner:
         **kwargs,
     ) -> T:
         """
-        Execute an async callable within the configured concurrency limit.
+        Execute an async callable within the configured concurrency and rate limits.
 
         When a results file is configured, the attempt is appended to its CSV journal.
 
@@ -308,14 +327,40 @@ class AsyncBatchRunner:
         :return: The callable's result.
         :raises Exception: Any exception raised by ``func``.
         """
-        # Start timing only after a concurrency slot is available.
         async with self.semaphore:
-            if (
-                _first_task_exception_future is not None
-                and _first_task_exception_future.done()
-            ):
-                raise asyncio.CancelledError
+            while True:
+                if (  # TODO why having this if block inside while True and not right before?
+                    _first_task_exception_future is not None
+                    and _first_task_exception_future.done()
+                ):
+                    raise asyncio.CancelledError
+                if self._max_tasks is None:  # TODO couldn't we instead have this if before running the while loop?
+                    break
 
+                # Expire old starts and reserve capacity before yielding.
+                now = time.monotonic()
+                while (
+                    self._tasks_start_times
+                    and now - self._tasks_start_times[0]
+                    >= self._rate_limit_period_seconds
+                ):
+                    self._tasks_start_times.popleft()
+                if len(self._tasks_start_times) < self._max_tasks:
+                    self._tasks_start_times.append(now)
+                    break
+
+                wait_seconds = self._rate_limit_period_seconds - (
+                    now - self._tasks_start_times[0]
+                )
+                if _first_task_exception_future is None:
+                    await asyncio.sleep(wait_seconds)
+                else:
+                    # Wake promptly if the batch fails while this call is queued.
+                    await asyncio.wait(
+                        (_first_task_exception_future,), timeout=wait_seconds
+                    )
+
+            # Start timing after both limits allow the call to start.
             error_msg = None
             result = None
             success = False
@@ -494,7 +539,7 @@ class AsyncBatchRunner:
     @property
     def num_active_count(self) -> int:
         """
-        Return the number of currently active calls.
+        Return the number of acquired concurrency slots.
 
         :return: Number of acquired concurrency slots.
         """
@@ -538,7 +583,7 @@ class AsyncBatchRunner:
         csv_path = self.results_file_path
         temp_path = csv_path.with_suffix(f"{csv_path.suffix}.tmp")
 
-        # First get ids of requests succeeded
+        # First get ids of tasks succeeded
         seen_success_ids: set[str] = set()
         if remove_only_those_succeeded:
             with csv_path.open() as csvfile:
