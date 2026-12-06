@@ -77,9 +77,7 @@ class AsyncBatchRunner:
         max_tasks, rate_limit_period_seconds = (
             rate_limit if isinstance(rate_limit, tuple) else (rate_limit, 1)
         )
-        if rate_limit is not None and (
-            type(max_tasks) is not int or max_tasks < 1
-        ):
+        if rate_limit is not None and (type(max_tasks) is not int or max_tasks < 1):
             raise ValueError(_ := "rate_limit tasks count must be a positive integer")
         if type(rate_limit_period_seconds) is not int or rate_limit_period_seconds < 1:
             raise ValueError(_ := "rate_limit period must be a positive integer")
@@ -329,12 +327,12 @@ class AsyncBatchRunner:
         """
         async with self.semaphore:
             while True:
-                if (  # TODO why having this if block inside while True and not right before?
+                if (
                     _first_task_exception_future is not None
                     and _first_task_exception_future.done()
                 ):
                     raise asyncio.CancelledError
-                if self._max_tasks is None:  # TODO couldn't we instead have this if before running the while loop?
+                if self._max_tasks is None:
                     break
 
                 # Expire old starts and reserve capacity before yielding.
