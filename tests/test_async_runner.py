@@ -2,25 +2,33 @@
 
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
 from aiojournal import AsyncBatchRunner
 
 
-async def test_map_preserves_order_and_limits_concurrency() -> None:
+@pytest.mark.parametrize("max_concurrency", [2, None])
+async def test_map_preserves_order_and_limits_concurrency(
+    max_concurrency: int | None,
+) -> None:
     num_active_calls = 0
     max_num_active_calls = 0
 
     async def tracked_double(value: int) -> int:
         nonlocal max_num_active_calls, num_active_calls
         num_active_calls += 1
+        assert runner.num_active_count == num_active_calls
         max_num_active_calls = max(max_num_active_calls, num_active_calls)
         await asyncio.sleep(0.01)
         num_active_calls -= 1
         return value * 2
 
-    runner = AsyncBatchRunner(max_concurrency=2)
+    runner = AsyncBatchRunner(
+        max_concurrency=max_concurrency, max_num_task_starts_per_duration=(4, 1)
+    )
     results = await runner.map(
         tracked_double,
         args_list=[{"value": value} for value in range(4)],
@@ -28,29 +36,99 @@ async def test_map_preserves_order_and_limits_concurrency() -> None:
     )
 
     assert results == [0, 2, 4, 6]
-    assert max_num_active_calls == 2
+    assert max_num_active_calls == (max_concurrency or 4)
+    assert runner.num_active_count == 0
 
 
-@pytest.mark.parametrize(("rate_limit", "period_seconds"), [(2, 1), ((2, 2), 2)])
-async def test_rate_limit_is_shared_between_call_and_gather(
-    rate_limit: int | tuple[int, int], period_seconds: int
+@pytest.mark.parametrize("max_concurrency", [None, 2])
+@pytest.mark.parametrize(
+    (
+        "max_num_task_starts_per_duration",
+        "min_interval_between_task_starts",
+        "expected_starts",
+    ),
+    [
+        ((2, 60), None, [0, 0, 60, 60, 120]),
+        (None, 0.02, [0, 0.02, 0.04, 0.06, 0.08]),
+        ((2, 60), 0.02, [0, 0.02, 60, 60.02, 120]),
+        ((1, 0.01), 0.02, [0, 0.02, 0.04, 0.06, 0.08]),
+    ],
+)
+async def test_start_limits_are_shared_between_call_and_gather(
+    monkeypatch: pytest.MonkeyPatch,
+    max_concurrency: int | None,
+    max_num_task_starts_per_duration: tuple[int, float] | None,
+    min_interval_between_task_starts: float | None,
+    expected_starts: list[float],
 ) -> None:
-    loop = asyncio.get_running_loop()
+    # Advance only the runner's clock so long windows have exact, fast tests.
+    now = 0.0
+
+    async def advance_time(seconds: float) -> None:
+        nonlocal now
+        now += seconds
 
     async def record_start() -> float:
-        return loop.time()
+        return now
 
-    runner = AsyncBatchRunner(rate_limit=rate_limit)
-    first_start = await runner.call(record_start, task_id="first")
-    _, third_start = await runner.gather(
-        [{"func": record_start}] * 2, task_ids=["second", "third"]
+    monkeypatch.setattr(
+        "aiojournal.async_runner.time",
+        SimpleNamespace(monotonic=lambda: now, time=lambda: now),
+    )
+    monkeypatch.setattr(asyncio, "sleep", advance_time)
+
+    runner = AsyncBatchRunner(
+        max_concurrency=max_concurrency,
+        max_num_task_starts_per_duration=max_num_task_starts_per_duration,
+        min_interval_between_task_starts=min_interval_between_task_starts,
+    )
+    first_start = await runner.run_one(record_start, task_id="first")
+    other_starts = await runner.gather(
+        [{"func": record_start}] * 4, task_ids=list("abcd")
     )
 
-    # Allow for scheduling between the limiter's timestamp and record_start.
-    assert third_start - first_start >= period_seconds - 0.005
+    assert [first_start, *other_starts] == pytest.approx(expected_starts)
 
 
-async def test_raise_on_failure_wakes_calls_waiting_for_rate_limit() -> None:
+async def test_start_limits_allow_slow_tasks_to_overlap() -> None:
+    runner = AsyncBatchRunner(
+        max_concurrency=2,
+        max_num_task_starts_per_duration=(1, 0.02),
+        min_interval_between_task_starts=0.01,
+    )
+    second_started = asyncio.Event()
+
+    async def first() -> float:
+        start = asyncio.get_running_loop().time()
+        await asyncio.sleep(0)
+        assert runner.num_active_count == 1
+        await second_started.wait()
+        return start
+
+    async def second() -> float:
+        second_started.set()
+        assert runner.num_active_count == 2
+        return asyncio.get_running_loop().time()
+
+    first_start, second_start = await asyncio.wait_for(
+        runner.gather(
+            [{"func": first}, {"func": second}],
+            task_ids=["first", "second"],
+            raise_on_failure=True,
+        ),
+        timeout=2,
+    )
+    assert second_start - first_start >= 0.019
+
+
+@pytest.mark.parametrize(
+    ("max_num_task_starts_per_duration", "min_interval_between_task_starts"),
+    [((1, 60), None), (None, 60)],
+)
+async def test_raise_on_failure_wakes_calls_waiting_to_start(
+    max_num_task_starts_per_duration: tuple[int, float] | None,
+    min_interval_between_task_starts: float | None,
+) -> None:
     failure_message = "failed on purpose"
     started_calls = []
 
@@ -62,18 +140,23 @@ async def test_raise_on_failure_wakes_calls_waiting_for_rate_limit() -> None:
     async def queued() -> None:
         started_calls.append("queued")
 
-    runner = AsyncBatchRunner(rate_limit=(1, 60))
+    runner = AsyncBatchRunner(
+        max_num_task_starts_per_duration=max_num_task_starts_per_duration,
+        min_interval_between_task_starts=min_interval_between_task_starts,
+    )
+    assert runner.max_concurrency is None
     with pytest.raises(ValueError, match=failure_message):
         await asyncio.wait_for(
             runner.gather(
-                [{"func": fail}, {"func": queued}],
-                task_ids=["failure", "queued"],
+                [{"func": fail}, {"func": queued}, {"func": queued}],
+                task_ids=["failure", "queued", "also-queued"],
                 raise_on_failure=True,
             ),
             timeout=2,
         )
 
     assert started_calls == ["failure"]
+    assert runner.num_active_count == 0
 
 
 async def test_gather_returns_exceptions_and_records_results(tmp_path: Path) -> None:
@@ -85,7 +168,9 @@ async def test_gather_returns_exceptions_and_records_results(tmp_path: Path) -> 
     async def fail() -> None:
         raise ValueError(failure_message)
 
-    runner = AsyncBatchRunner(results_file_path=tmp_path / "nested" / "results.csv")
+    runner = AsyncBatchRunner(
+        max_concurrency=2, results_file_path=tmp_path / "nested" / "results.csv"
+    )
     results = await runner.gather(
         [{"func": succeed, "value": 3}, {"func": fail}],
         task_ids=["success", "failure"],
@@ -206,25 +291,31 @@ async def test_results_file_enforces_inferred_return_format(tmp_path: Path) -> N
     async def dictionary_result() -> dict[str, str]:
         return {"result": "primary"}
 
-    scalar_runner = AsyncBatchRunner(results_file_path=tmp_path / "scalar.csv")
-    await scalar_runner.call(scalar_result, task_id="scalar")
+    scalar_runner = AsyncBatchRunner(
+        max_concurrency=1, results_file_path=tmp_path / "scalar.csv"
+    )
+    await scalar_runner.run_one(scalar_result, task_id="scalar")
     with pytest.raises(TypeError, match="Expected a scalar result"):
-        await scalar_runner.call(dictionary_result, task_id="dictionary")
+        await scalar_runner.run_one(dictionary_result, task_id="dictionary")
 
     dictionary_results_file_path = tmp_path / "dictionary.csv"
-    dictionary_runner = AsyncBatchRunner(results_file_path=dictionary_results_file_path)
-    await dictionary_runner.call(dictionary_result, task_id="dictionary")
+    dictionary_runner = AsyncBatchRunner(
+        max_concurrency=1, results_file_path=dictionary_results_file_path
+    )
+    await dictionary_runner.run_one(dictionary_result, task_id="dictionary")
 
     # The custom schema must also be enforced after reopening the results file.
-    dictionary_runner = AsyncBatchRunner(results_file_path=dictionary_results_file_path)
+    dictionary_runner = AsyncBatchRunner(
+        max_concurrency=1, results_file_path=dictionary_results_file_path
+    )
     with pytest.raises(TypeError, match="Expected a dictionary result"):
-        await dictionary_runner.call(scalar_result, task_id="scalar")
+        await dictionary_runner.run_one(scalar_result, task_id="scalar")
 
     async def dictionary_result_with_extra_column() -> dict[str, str]:
         return {"result": "primary", "extra": "unexpected"}
 
     with pytest.raises(ValueError, match="unexpected columns: extra"):
-        await dictionary_runner.call(
+        await dictionary_runner.run_one(
             dictionary_result_with_extra_column,
             task_id="extra-column",
         )
@@ -241,7 +332,9 @@ async def test_failed_attempt_cleanup_keeps_successes_and_unresolved_failures(
     async def succeed() -> str:
         return "done"
 
-    runner = AsyncBatchRunner(results_file_path=tmp_path / "results.csv")
+    runner = AsyncBatchRunner(
+        max_concurrency=3, results_file_path=tmp_path / "results.csv"
+    )
     await runner.gather(
         [{"func": fail}, {"func": succeed}, {"func": fail}],
         task_ids=["retried", "retried", "unresolved"],
@@ -258,19 +351,41 @@ async def test_failed_attempt_cleanup_keeps_successes_and_unresolved_failures(
     assert remaining_results_by_task_id["unresolved"]["error"] == failure_message
 
 
+def test_requires_at_least_one_limit() -> None:
+    with pytest.raises(ValueError, match="At least one"):
+        AsyncBatchRunner()
+
+    with pytest.raises(ValueError, match="At least one"):
+        AsyncBatchRunner(
+            max_concurrency=None,
+            max_num_task_starts_per_duration=None,
+            min_interval_between_task_starts=None,
+        )
+
+
+@pytest.mark.parametrize(
+    ("parameter_name", "invalid_value"),
+    [
+        ("max_concurrency", 0),
+        ("max_concurrency", 1.5),
+        ("max_num_task_starts_per_duration", 10),
+        ("max_num_task_starts_per_duration", (1,)),
+        ("max_num_task_starts_per_duration", (0, 60)),
+        ("max_num_task_starts_per_duration", (1, 0)),
+        ("max_num_task_starts_per_duration", (1, float("inf"))),
+        ("min_interval_between_task_starts", 0),
+        ("min_interval_between_task_starts", -0.01),
+        ("min_interval_between_task_starts", float("nan")),
+    ],
+)
+def test_rejects_invalid_limit(parameter_name: str, invalid_value: object) -> None:
+    arguments: dict[str, Any] = {parameter_name: invalid_value}
+    with pytest.raises(ValueError, match=parameter_name):
+        AsyncBatchRunner(**arguments)
+
+
 async def test_rejects_invalid_batch_configuration() -> None:
-    with pytest.raises(ValueError, match="max_concurrency must be at least 1"):
-        AsyncBatchRunner(max_concurrency=0)
-
-    with pytest.raises(ValueError, match="rate_limit task count must be a positive"):
-        AsyncBatchRunner(rate_limit=0)
-
-    with pytest.raises(
-        ValueError, match="rate_limit period must be a positive integer"
-    ):
-        AsyncBatchRunner(rate_limit=(1, 0))
-
-    runner = AsyncBatchRunner()
+    runner = AsyncBatchRunner(max_concurrency=1)
     assert list(runner.read_results_csv()) == []
 
     with pytest.raises(ValueError, match="Length of task_ids"):
