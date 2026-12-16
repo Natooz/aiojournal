@@ -1,5 +1,11 @@
 # aiojournal
 
+[![PyPI version fury.io](https://badge.fury.io/py/aiojournal.svg)](https://pypi.python.org/pypi/aiojournal/)
+[![Python 3.10+](https://img.shields.io/badge/python-≥3.10-blue.svg)](https://www.python.org/downloads/)
+[![GitHub CI](https://github.com/Natooz/aiojournal/actions/workflows/tests.yml/badge.svg)](https://github.com/Natooz/aiojournal/actions/workflows/tests.yml)
+[![GitHub license](https://img.shields.io/github/license/Natooz/aiojournal.svg)](https://github.com/Natooz/aiojournal/blob/main/LICENSE)
+[![Downloads](https://static.pepy.tech/badge/aiojournal)](https://pepy.tech/project/aiojournal)
+
 An asynchronous coroutine execution runner with concurrency control and results persistence and resumability.
 
 Especially useful when making concurrent API calls while directly saving each request's result, for example when benchmarking LLMs through API or inference engines.
@@ -8,6 +14,16 @@ It is minimal and lightweight, only dependency is [tqdm](https://github.com/tqdm
 ```bash
 pip install aiojournal
 ```
+
+## Task limits
+
+Enable at least one limit (time unit is second). All can be combined.
+
+| Parameter | Default | Example                                                              |
+| --- | --- |----------------------------------------------------------------------|
+| `max_concurrency` | `None` | `40` allows up to 40 calls to run at simultaneously.                 |
+| `max_num_task_starts_per_duration` | `None` | `(100, 60)` at most 100 task starts in any rolling 60-second window. |
+| `min_interval_between_task_starts` | `None` | `0.02` spaces consecutive starts at least 20 ms apart.               |
 
 ## Example
 
@@ -28,17 +44,18 @@ async def describe(value: int) -> dict[str, int | str]:
     }
 
 
-# Running coroutines, 2 simultaneously
+# Allow two calls to overlap and space their starts by at least 20 ms.
 async def main() -> None:
     runner = AsyncBatchRunner(
         max_concurrency=2,
         results_file_path=Path("tasks.csv"),
-        rate_limit=(2, 5),  # max 2 tasks every 5 seconds
+        max_num_task_starts_per_duration=(2, 1),
+        min_interval_between_task_starts=0.02,
     )
     results = await runner.map(
         describe,
         args_list=[{"value": 1}, {"value": 2}, {"value": 3}],
-        task_ids=["one", "two", "thr"],
+        task_ids=["one", "two", "three"],
     )
     # {"result": 2, "input": 1, "parity": "odd"}
     # {"result": 4, "input": 2, "parity": "even"}
@@ -58,10 +75,10 @@ for result in runner.read_results_csv():  # generator
 And will look like this (with different timestamps and durations):
 
 ```csv
-task_id,start_time,end_time,duration_seconds,success,result,error,input,parity
-one,2026-08-23T16:00:00+00:00,2026-08-23T16:00:00.100000+00:00,0.1000,True,2,,1,odd
-two,2026-08-23T16:00:00+00:00,2026-08-23T16:00:00.100000+00:00,0.1000,True,4,,2,even
-three,2026-08-23T16:00:00.100000+00:00,2026-08-23T16:00:00.200000+00:00,0.1000,True,6,,3,odd
+task_id,start_time,end_time,duration_seconds,success,error,result,input,parity
+one,2026-08-23T16:00:00+00:00,2026-08-23T16:00:00.100000+00:00,0.1000,True,,2,1,odd
+two,2026-08-23T16:00:00.020000+00:00,2026-08-23T16:00:00.120000+00:00,0.1000,True,,4,2,even
+three,2026-08-23T16:00:01+00:00,2026-08-23T16:00:01.100000+00:00,0.1000,True,,6,3,odd
 ```
 
 Columns names are inferred from the dictionary returned by the function provided to the

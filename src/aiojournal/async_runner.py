@@ -7,7 +7,9 @@ import csv
 import logging
 import time
 from collections import deque
+from contextlib import nullcontext
 from datetime import datetime, timezone
+from math import inf
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from tqdm.asyncio import tqdm_asyncio
@@ -24,8 +26,6 @@ logger = logging.getLogger(__name__)
 
 # Type definitions
 T = TypeVar("T")  # Return type for the callable
-
-MAX_CONCURRENCY = 100
 
 # Scalar and dictionary files deliberately place ``error`` differently. The header
 # order determines the return format
@@ -52,42 +52,96 @@ RESULTS_FILE_RESERVED_DICTIONARY_KEYS = frozenset(
 class AsyncBatchRunner:
     """An async runner with concurrency and optional call rate limits."""
 
+    # TODO retries
     def __init__(
         self,
-        max_concurrency: int = MAX_CONCURRENCY,
+        max_concurrency: int | None = None,
+        max_num_task_starts_per_duration: tuple[int, float] | None = None,
+        min_interval_between_task_starts: float | None = None,
         results_file_path: Path | None = None,
-        rate_limit: int | tuple[int, int] | None = None,
     ) -> None:
         """
         Initialize the runner and its limits.
 
-        :param max_concurrency: Maximum number of concurrent function calls.
-            (default: 500)
+        Set at least one limit. Each omitted limit defaults to ``None``.
+
+        :param max_concurrency: Maximum number of concurrent calls.
+        :param max_num_task_starts_per_duration: Pair of ``(max_starts, seconds)``
+            limiting task starts in any rolling window of that duration. Essentially a
+            rate limit.
+        :param min_interval_between_task_starts: Minimum number of seconds between
+            consecutive task starts.
         :param results_file_path: File where task results are appended, or ``None`` to
             disable journaling. (default: ``None``)
-        :param rate_limit: Maximum callable starts per second, a pair of positive
-            integers ``(max_tasks, period_seconds)`` for a rolling window, an integer
-            for specify the maximum number of tasks run every second, or ``None`` for no
-            rate limit. (default: ``None``)
-        :raises ValueError: If limits are invalid or an existing results file has an
-            incompatible header.
+        :raises ValueError: If no limit is set, a limit is invalid, or an existing
+            results file has an incompatible header.
         """
-        if max_concurrency < 1:
-            raise ValueError(_ := "max_concurrency must be at least 1")
-        max_tasks, rate_limit_period_seconds = (
-            rate_limit if isinstance(rate_limit, tuple) else (rate_limit, 1)
-        )
-        if rate_limit is not None and (type(max_tasks) is not int or max_tasks < 1):
-            raise ValueError(_ := "rate_limit task count must be a positive integer")
-        if type(rate_limit_period_seconds) is not int or rate_limit_period_seconds < 1:
-            raise ValueError(_ := "rate_limit period must be a positive integer")
+        if all(
+            limit is None
+            for limit in (
+                max_concurrency,
+                max_num_task_starts_per_duration,
+                min_interval_between_task_starts,
+            )
+        ):
+            message = (
+                "At least one of max_concurrency, max_num_task_starts_per_duration, "
+                "or min_interval_between_task_starts must be set"
+            )
+            raise ValueError(message)
+
+        if max_concurrency is not None and (
+            type(max_concurrency) is not int or max_concurrency < 1
+        ):
+            raise ValueError(_ := "max_concurrency must be a positive integer")
+
+        # A rolling window needs only the last N starts. Spacing alone needs one.
+        if max_num_task_starts_per_duration is None:
+            max_num_task_starts, duration_seconds = 1, 0.0
+        else:
+            if (
+                not isinstance(max_num_task_starts_per_duration, tuple)
+                or len(max_num_task_starts_per_duration) != 2
+            ):
+                message = (
+                    "max_num_task_starts_per_duration must be (max_starts, seconds)"
+                )
+                raise ValueError(message)
+            max_num_task_starts, duration_seconds = max_num_task_starts_per_duration
+            if type(max_num_task_starts) is not int or max_num_task_starts < 1:
+                message = (
+                    "max_num_task_starts_per_duration requires a positive integer count"
+                )
+                raise ValueError(message)
+            if (
+                type(duration_seconds) not in (int, float)
+                or not 0 < duration_seconds < inf
+            ):
+                message = (
+                    "max_num_task_starts_per_duration requires positive finite seconds"
+                )
+                raise ValueError(message)
+
+        if min_interval_between_task_starts is not None and (
+            type(min_interval_between_task_starts) not in (int, float)
+            or not 0 < min_interval_between_task_starts < inf
+        ):
+            message = "min_interval_between_task_starts must be positive and finite"
+            raise ValueError(message)
 
         self.max_concurrency = max_concurrency
-        self.semaphore = asyncio.Semaphore(max_concurrency)
-        self._max_tasks = max_tasks
-        self._rate_limit_period_seconds = rate_limit_period_seconds
-        self._tasks_start_times: deque[float] = deque()
-        self._tasks = set()
+        self.semaphore = (
+            asyncio.Semaphore(max_concurrency)
+            if max_concurrency is not None
+            else nullcontext()
+        )
+        self._num_active_calls = 0
+
+        self._start_lock = asyncio.Lock()
+        self._min_start_interval = min_interval_between_task_starts or 0.0
+        self._window_seconds = duration_seconds
+        self._task_start_times: deque[float] = deque(maxlen=max_num_task_starts)
+
         self.results_file_path = results_file_path
         self.csv_lock = asyncio.Lock()  # Lock to prevent concurrent writes to CSV
         self._returns_dictionary_results: bool | None = None
@@ -304,6 +358,45 @@ class AsyncBatchRunner:
                         ]
                     )
 
+    async def _wait_for_start(
+        self, first_task_exception_future: asyncio.Future[Exception] | None
+    ) -> None:
+        """
+        Wait for both time limits and record the actual start before yielding.
+
+        :raises asyncio.CancelledError: If the batch fails while this call is queued.
+        """
+        # Only the next caller needs a timer. Release the lock before running it.
+        async with self._start_lock:
+            start_times = self._task_start_times
+            earliest_start = None
+            if start_times:
+                earliest_start = start_times[-1] + self._min_start_interval
+                if len(start_times) == start_times.maxlen:
+                    earliest_start = max(
+                        earliest_start, start_times[0] + self._window_seconds
+                    )
+
+            while True:
+                if (
+                    first_task_exception_future is not None
+                    and first_task_exception_future.done()
+                ):
+                    raise asyncio.CancelledError
+                now = time.monotonic()
+                if earliest_start is None or now >= earliest_start:
+                    start_times.append(now)
+                    return
+
+                wait_seconds = earliest_start - now
+                if first_task_exception_future is None:
+                    await asyncio.sleep(wait_seconds)
+                else:
+                    # Wake promptly if the batch fails while this call is queued.
+                    await asyncio.wait(
+                        (first_task_exception_future,), timeout=wait_seconds
+                    )
+
     async def call(
         self,
         func: Callable[..., Awaitable[T]],
@@ -326,43 +419,20 @@ class AsyncBatchRunner:
         :raises Exception: Any exception raised by ``func``.
         """
         async with self.semaphore:
-            while True:
-                if (
-                    _first_task_exception_future is not None
-                    and _first_task_exception_future.done()
-                ):
-                    raise asyncio.CancelledError
-                if self._max_tasks is None:
-                    break
+            if self._window_seconds or self._min_start_interval:
+                await self._wait_for_start(_first_task_exception_future)
+            elif (
+                _first_task_exception_future is not None
+                and _first_task_exception_future.done()
+            ):
+                raise asyncio.CancelledError
 
-                # Expire old starts and reserve capacity before yielding.
-                now = time.monotonic()
-                while (
-                    self._tasks_start_times
-                    and now - self._tasks_start_times[0]
-                    >= self._rate_limit_period_seconds
-                ):
-                    self._tasks_start_times.popleft()
-                if len(self._tasks_start_times) < self._max_tasks:
-                    self._tasks_start_times.append(now)
-                    break
-
-                wait_seconds = self._rate_limit_period_seconds - (
-                    now - self._tasks_start_times[0]
-                )
-                if _first_task_exception_future is None:
-                    await asyncio.sleep(wait_seconds)
-                else:
-                    # Wake promptly if the batch fails while this call is queued.
-                    await asyncio.wait(
-                        (_first_task_exception_future,), timeout=wait_seconds
-                    )
-
-            # Start timing after both limits allow the call to start.
+            # Exclude queue time from the journal and active count.
             error_msg = None
             result = None
             success = False
             start_time = time.time()
+            self._num_active_calls += 1
 
             try:
                 result = await func(**kwargs)
@@ -384,6 +454,7 @@ class AsyncBatchRunner:
                 raise
 
             finally:
+                self._num_active_calls -= 1
                 # Save result to CSV
                 if self.results_file_path is not None:
                     # Saving can fail if the result has the wrong type or dictionary
@@ -464,10 +535,6 @@ class AsyncBatchRunner:
         else:
             results = await asyncio.gather(*tasks, return_exceptions=True)
 
-        # Remove completed tasks
-        for task in tasks:
-            self._tasks.discard(task)
-
         if first_task_exception_future is not None:
             if first_task_exception_future.done():
                 raise first_task_exception_future.result()
@@ -536,12 +603,8 @@ class AsyncBatchRunner:
 
     @property
     def num_active_count(self) -> int:
-        """
-        Return the number of acquired concurrency slots.
-
-        :return: Number of acquired concurrency slots.
-        """
-        return self.max_concurrency - self.semaphore._value
+        """Return the number of calls that have started and are still running."""
+        return self._num_active_calls
 
     def read_results_csv(
         self, csv_path: Path | None = None
