@@ -397,7 +397,7 @@ class AsyncBatchRunner:
                         (first_task_exception_future,), timeout=wait_seconds
                     )
 
-    async def call(
+    async def run_one(
         self,
         func: Callable[..., Awaitable[T]],
         task_id: str,
@@ -518,7 +518,7 @@ class AsyncBatchRunner:
             func = item_copy.pop("func")
             # Create a task that will call the function with semaphore management
             task = asyncio.create_task(
-                self.call(
+                self.run_one(
                     func,
                     task_id=task_id,
                     _first_task_exception_future=first_task_exception_future,

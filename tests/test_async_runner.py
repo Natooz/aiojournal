@@ -82,7 +82,7 @@ async def test_start_limits_are_shared_between_call_and_gather(
         max_num_task_starts_per_duration=max_num_task_starts_per_duration,
         min_interval_between_task_starts=min_interval_between_task_starts,
     )
-    first_start = await runner.call(record_start, task_id="first")
+    first_start = await runner.run_one(record_start, task_id="first")
     other_starts = await runner.gather(
         [{"func": record_start}] * 4, task_ids=list("abcd")
     )
@@ -294,28 +294,28 @@ async def test_results_file_enforces_inferred_return_format(tmp_path: Path) -> N
     scalar_runner = AsyncBatchRunner(
         max_concurrency=1, results_file_path=tmp_path / "scalar.csv"
     )
-    await scalar_runner.call(scalar_result, task_id="scalar")
+    await scalar_runner.run_one(scalar_result, task_id="scalar")
     with pytest.raises(TypeError, match="Expected a scalar result"):
-        await scalar_runner.call(dictionary_result, task_id="dictionary")
+        await scalar_runner.run_one(dictionary_result, task_id="dictionary")
 
     dictionary_results_file_path = tmp_path / "dictionary.csv"
     dictionary_runner = AsyncBatchRunner(
         max_concurrency=1, results_file_path=dictionary_results_file_path
     )
-    await dictionary_runner.call(dictionary_result, task_id="dictionary")
+    await dictionary_runner.run_one(dictionary_result, task_id="dictionary")
 
     # The custom schema must also be enforced after reopening the results file.
     dictionary_runner = AsyncBatchRunner(
         max_concurrency=1, results_file_path=dictionary_results_file_path
     )
     with pytest.raises(TypeError, match="Expected a dictionary result"):
-        await dictionary_runner.call(scalar_result, task_id="scalar")
+        await dictionary_runner.run_one(scalar_result, task_id="scalar")
 
     async def dictionary_result_with_extra_column() -> dict[str, str]:
         return {"result": "primary", "extra": "unexpected"}
 
     with pytest.raises(ValueError, match="unexpected columns: extra"):
-        await dictionary_runner.call(
+        await dictionary_runner.run_one(
             dictionary_result_with_extra_column,
             task_id="extra-column",
         )
