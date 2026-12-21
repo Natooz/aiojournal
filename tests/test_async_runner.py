@@ -82,6 +82,8 @@ async def test_start_limits_are_shared_between_call_and_gather(
         max_concurrency=max_concurrency,
         max_num_task_starts_per_duration=max_num_task_starts_per_duration,
         min_interval_between_task_starts=min_interval_between_task_starts,
+        # Use asyncio.sleep so the fake clock controls the delays.
+        finish_running_tasks_on_interrupt=False,
     )
     first_start = await runner.run_one(record_start, task_id="first")
     other_starts = await runner.gather(
@@ -160,7 +162,10 @@ async def test_raise_on_failure_wakes_calls_waiting_to_start(
     assert runner.num_active_count == 0
 
 
-async def test_gather_returns_exceptions_and_records_results(tmp_path: Path) -> None:
+@pytest.mark.parametrize("progress_bar_desc", [None, "Batch"])
+async def test_gather_returns_exceptions_and_records_results(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], progress_bar_desc: str | None
+) -> None:
     failure_message = "failed on purpose"
 
     async def succeed(value: int) -> int:
@@ -175,6 +180,7 @@ async def test_gather_returns_exceptions_and_records_results(tmp_path: Path) -> 
     results = await runner.gather(
         [{"func": succeed, "value": 3}, {"func": fail}],
         task_ids=["success", "failure"],
+        progress_bar_desc=progress_bar_desc,
     )
     recorded_results_by_task_id = {
         result["task_id"]: result for result in runner.read_results_csv()
@@ -182,6 +188,9 @@ async def test_gather_returns_exceptions_and_records_results(tmp_path: Path) -> 
 
     assert results[0] == 3
     assert isinstance(results[1], ValueError)
+    progress_output = capsys.readouterr().err
+    assert ("2/2" in progress_output) == (progress_bar_desc is not None)
+    assert "Finishing running tasks" not in progress_output
     assert recorded_results_by_task_id["success"]["success"] == "True"
     assert recorded_results_by_task_id["success"]["result"] == "3"
     assert recorded_results_by_task_id["failure"]["success"] == "False"
@@ -235,6 +244,8 @@ async def test_raise_on_failure_finishes_active_calls_and_skips_queued(
 )
 def test_graceful_shutdown_finishes_and_journals_only_active_calls(
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
     min_interval: float | None,
     progress_bar_desc: str | None,
     raise_on_failure: bool,
@@ -271,11 +282,62 @@ def test_graceful_shutdown_finishes_and_journals_only_active_calls(
 
     expected_task_ids = ["first", "second"] if min_interval is None else ["first"]
     assert started_task_ids == expected_task_ids
+    expected_count = "2 running tasks" if min_interval is None else "1 running task"
+    assert len(caplog.messages) == 1
+    assert caplog.messages[0].splitlines() == [
+        f"SIGINT received. Waiting for {expected_count} to finish before stopping.",
+        "Press Ctrl+C again to interrupt immediately. Unsaved results may be lost.",
+    ]
+    progress_output = capsys.readouterr().err
+    if progress_bar_desc is None:
+        assert "Finishing running tasks" not in progress_output
+    else:
+        assert "0/3" in progress_output
+        assert "3/3" not in progress_output
+        assert "Finishing running tasks" in progress_output
+        assert "1/1" in progress_output
     assert {row["task_id"]: row["result"] for row in runner.read_results_csv()} == {
         name: name for name in expected_task_ids
     }
     assert runner.num_active_count == 0
     assert signal.getsignal(signal.SIGINT) is previous_handler
+
+
+def test_shutdown_progress_counts_only_calls_running_at_sigint(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runner = AsyncBatchRunner(
+        max_concurrency=2, results_file_path=tmp_path / "tasks.csv"
+    )
+    sibling_started = asyncio.Event()
+    interrupted = asyncio.Event()
+
+    async def work(name: str) -> str:
+        if name == "interrupt":
+            await sibling_started.wait()
+            signal.raise_signal(signal.SIGINT)
+            # Finish before the event loop can display the shutdown bar.
+            interrupted.set()
+        elif name == "sibling":
+            sibling_started.set()
+            await interrupted.wait()
+        return name
+
+    task_ids = ["done", "interrupt", "sibling", "queued"]
+    batch = runner.map(
+        work, [{"name": name} for name in task_ids], task_ids, progress_bar_desc="Batch"
+    )
+    with pytest.raises(KeyboardInterrupt):
+        asyncio.run(asyncio.wait_for(batch, timeout=2))
+
+    batch_output, shutdown_output = capsys.readouterr().err.split(
+        "Finishing running tasks", 1
+    )
+    assert "1/4" in batch_output
+    assert "4/4" not in batch_output
+    assert "1/2" in shutdown_output
+    assert "2/2" in shutdown_output
+    assert [row["task_id"] for row in runner.read_results_csv()] == task_ids[:3]
 
 
 @pytest.mark.parametrize("queue_batch", [False, True])
@@ -317,8 +379,11 @@ def test_overlapping_runs_wait_for_active_calls(
     assert signal.getsignal(signal.SIGINT) is previous_handler
 
 
-def test_nested_calls_forward_sigint_once_after_the_outer_call() -> None:
-    runner = AsyncBatchRunner(max_concurrency=2, finish_running_tasks_on_interrupt=True)
+def test_nested_calls_forward_sigint_once_after_the_outer_call(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    runner = AsyncBatchRunner(max_concurrency=2)
+    inner_runner = AsyncBatchRunner(max_concurrency=1)
     events = []
 
     def handle_interrupt(_signum: int, _frame: object) -> None:
@@ -329,7 +394,7 @@ def test_nested_calls_forward_sigint_once_after_the_outer_call() -> None:
         events.append("inner")
 
     async def outer() -> None:
-        await runner.run_one(inner, task_id="inner")
+        await inner_runner.run_one(inner, task_id="inner")
         events.append("outer")
 
     previous_handler = signal.signal(signal.SIGINT, handle_interrupt)
@@ -339,9 +404,13 @@ def test_nested_calls_forward_sigint_once_after_the_outer_call() -> None:
     finally:
         signal.signal(signal.SIGINT, previous_handler)
     assert events == ["inner", "outer", "interrupt"]
+    assert len(caplog.messages) == 1
+    assert "2 running tasks" in caplog.messages[0]
 
 
-def test_second_interrupt_does_not_wait_for_active_call() -> None:
+def test_second_interrupt_does_not_wait_for_active_call(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     runner = AsyncBatchRunner(max_concurrency=1, finish_running_tasks_on_interrupt=True)
     previous_handler = signal.getsignal(signal.SIGINT)
     first_interrupt_deferred = False
@@ -357,22 +426,44 @@ def test_second_interrupt_does_not_wait_for_active_call() -> None:
     with pytest.raises(KeyboardInterrupt):
         asyncio.run(runner.run_one(interrupt_twice, task_id="interrupted"))
     assert first_interrupt_deferred
+    assert len(caplog.messages) == 1
     assert signal.getsignal(signal.SIGINT) is previous_handler
     asyncio.run(runner.run_one(asyncio.sleep, task_id="next", delay=0))
     assert signal.getsignal(signal.SIGINT) is previous_handler
 
 
-@pytest.mark.parametrize("graceful_shutdown", [False, True])
-async def test_sigint_handling_is_opt_in_and_scoped_to_the_run(
-    graceful_shutdown: bool,
+def test_interrupt_between_tasks_reports_no_running_tasks(
+    caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runner = AsyncBatchRunner(min_interval_between_task_starts=60)
+
+    async def main() -> None:
+        await runner.run_one(asyncio.sleep, task_id="done", delay=0)
+        asyncio.get_running_loop().call_soon(signal.raise_signal, signal.SIGINT)
+        await runner.gather(
+            [{"func": asyncio.sleep, "delay": 0}], ["queued"], progress_bar_desc="Batch"
+        )
+
+    with pytest.raises(KeyboardInterrupt):
+        asyncio.run(asyncio.wait_for(main(), timeout=2))
+    assert caplog.messages == ["SIGINT received. No tasks are running. Stopping now."]
+    assert "Finishing running tasks" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("finish_running_tasks_on_interrupt", [False, True])
+async def test_sigint_handling_is_scoped_to_the_run(
+    finish_running_tasks_on_interrupt: bool,
 ) -> None:
     previous_handler = signal.getsignal(signal.SIGINT)
-    runner = AsyncBatchRunner(max_concurrency=1, finish_running_tasks_on_interrupt=graceful_shutdown)
+    runner = AsyncBatchRunner(
+        max_concurrency=1,
+        finish_running_tasks_on_interrupt=finish_running_tasks_on_interrupt,
+    )
     failure_message = "failed on purpose"
 
     async def fail() -> None:
         handler_changed = signal.getsignal(signal.SIGINT) is not previous_handler
-        assert handler_changed == graceful_shutdown
+        assert handler_changed == finish_running_tasks_on_interrupt
         raise RuntimeError(failure_message)
 
     with pytest.raises(RuntimeError, match=failure_message):
