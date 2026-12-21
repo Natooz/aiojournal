@@ -1,6 +1,7 @@
 """Tests for the asynchronous batch runner."""
 
 import asyncio
+import signal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -226,6 +227,157 @@ async def test_raise_on_failure_finishes_active_calls_and_skips_queued(
 
     assert started_task_names == ["failure", "active"]
     assert completed_task_names == ["active"]
+
+
+@pytest.mark.parametrize(
+    ("min_interval", "progress_bar_desc", "raise_on_failure"),
+    [(None, None, False), (60, None, False), (60, "test batch", True)],
+)
+def test_graceful_shutdown_finishes_and_journals_only_active_calls(
+    tmp_path: Path,
+    min_interval: float | None,
+    progress_bar_desc: str | None,
+    raise_on_failure: bool,
+) -> None:
+    previous_handler = signal.getsignal(signal.SIGINT)
+    runner = AsyncBatchRunner(
+        max_concurrency=2,
+        min_interval_between_task_starts=min_interval,
+        results_file_path=tmp_path / "results.csv",
+        finish_running_tasks_on_interrupt=True,
+    )
+    started_task_ids = []
+
+    async def execute(name: str) -> str:
+        started_task_ids.append(name)
+        if name == "first":
+            # Let the other calls reach the semaphore or the rate limiter.
+            await asyncio.sleep(0)
+            assert signal.getsignal(signal.SIGINT) is not previous_handler
+            signal.raise_signal(signal.SIGINT)
+        await asyncio.sleep(0)
+        return name
+
+    task_ids = ["first", "second", "third"]
+    batch = runner.map(
+        execute,
+        args_list=[{"name": name} for name in task_ids],
+        task_ids=task_ids,
+        progress_bar_desc=progress_bar_desc,
+        raise_on_failure=raise_on_failure,
+    )
+    with pytest.raises(KeyboardInterrupt):
+        asyncio.run(asyncio.wait_for(batch, timeout=2))
+
+    expected_task_ids = ["first", "second"] if min_interval is None else ["first"]
+    assert started_task_ids == expected_task_ids
+    assert {row["task_id"]: row["result"] for row in runner.read_results_csv()} == {
+        name: name for name in expected_task_ids
+    }
+    assert runner.num_active_count == 0
+    assert signal.getsignal(signal.SIGINT) is previous_handler
+
+
+@pytest.mark.parametrize("queue_batch", [False, True])
+@pytest.mark.parametrize("interrupt_before_yield", [False, True])
+def test_overlapping_runs_wait_for_active_calls(
+    queue_batch: bool, interrupt_before_yield: bool
+) -> None:
+    previous_handler = signal.getsignal(signal.SIGINT)
+    runner = AsyncBatchRunner(
+        min_interval_between_task_starts=60, finish_running_tasks_on_interrupt=True
+    )
+    completed_task_names = []
+
+    async def execute(name: str) -> None:
+        if name == "active":
+            if interrupt_before_yield:
+                signal.raise_signal(signal.SIGINT)
+            else:
+                asyncio.get_running_loop().call_soon(signal.raise_signal, signal.SIGINT)
+                await asyncio.sleep(0.01)
+        completed_task_names.append(name)
+
+    async def main() -> None:
+        queued = (
+            runner.gather(
+                [{"func": execute, "name": "queued"}], ["b"], raise_on_failure=True
+            )
+            if queue_batch
+            else runner.run_one(execute, task_id="b", name="queued")
+        )
+        await asyncio.gather(
+            runner.run_one(execute, task_id="a", name="active"),
+            queued,
+        )
+
+    with pytest.raises(KeyboardInterrupt):
+        asyncio.run(asyncio.wait_for(main(), timeout=2))
+    assert completed_task_names == ["active"]
+    assert signal.getsignal(signal.SIGINT) is previous_handler
+
+
+def test_nested_calls_forward_sigint_once_after_the_outer_call() -> None:
+    runner = AsyncBatchRunner(max_concurrency=2, finish_running_tasks_on_interrupt=True)
+    events = []
+
+    def handle_interrupt(_signum: int, _frame: object) -> None:
+        events.append("interrupt")
+
+    async def inner() -> None:
+        signal.raise_signal(signal.SIGINT)
+        events.append("inner")
+
+    async def outer() -> None:
+        await runner.run_one(inner, task_id="inner")
+        events.append("outer")
+
+    previous_handler = signal.signal(signal.SIGINT, handle_interrupt)
+    try:
+        asyncio.run(asyncio.wait_for(runner.run_one(outer, task_id="outer"), timeout=2))
+        assert signal.getsignal(signal.SIGINT) is handle_interrupt
+    finally:
+        signal.signal(signal.SIGINT, previous_handler)
+    assert events == ["inner", "outer", "interrupt"]
+
+
+def test_second_interrupt_does_not_wait_for_active_call() -> None:
+    runner = AsyncBatchRunner(max_concurrency=1, finish_running_tasks_on_interrupt=True)
+    previous_handler = signal.getsignal(signal.SIGINT)
+    first_interrupt_deferred = False
+
+    async def interrupt_twice() -> None:
+        nonlocal first_interrupt_deferred
+        signal.raise_signal(signal.SIGINT)
+        await asyncio.sleep(0)
+        first_interrupt_deferred = True
+        signal.raise_signal(signal.SIGINT)
+        pytest.fail("The second interrupt should stop the call immediately")
+
+    with pytest.raises(KeyboardInterrupt):
+        asyncio.run(runner.run_one(interrupt_twice, task_id="interrupted"))
+    assert first_interrupt_deferred
+    assert signal.getsignal(signal.SIGINT) is previous_handler
+    asyncio.run(runner.run_one(asyncio.sleep, task_id="next", delay=0))
+    assert signal.getsignal(signal.SIGINT) is previous_handler
+
+
+@pytest.mark.parametrize("graceful_shutdown", [False, True])
+async def test_sigint_handling_is_opt_in_and_scoped_to_the_run(
+    graceful_shutdown: bool,
+) -> None:
+    previous_handler = signal.getsignal(signal.SIGINT)
+    runner = AsyncBatchRunner(max_concurrency=1, finish_running_tasks_on_interrupt=graceful_shutdown)
+    failure_message = "failed on purpose"
+
+    async def fail() -> None:
+        handler_changed = signal.getsignal(signal.SIGINT) is not previous_handler
+        assert handler_changed == graceful_shutdown
+        raise RuntimeError(failure_message)
+
+    with pytest.raises(RuntimeError, match=failure_message):
+        await runner.gather([{"func": fail}], ["failure"], raise_on_failure=True)
+    assert signal.getsignal(signal.SIGINT) is previous_handler
 
 
 async def test_dictionary_results_infer_columns_after_persisted_failures(

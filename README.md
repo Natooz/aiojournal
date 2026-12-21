@@ -25,6 +25,32 @@ Enable at least one limit (time unit is second). All can be combined.
 | `max_num_task_starts_per_duration` | `None` | `(100, 60)` at most 100 task starts in any rolling 60-second window. |
 | `min_interval_between_task_starts` | `None` | `0.02` spaces consecutive starts at least 20 ms apart.               |
 
+## Graceful shutdown
+
+Set `graceful_shutdown=True` to let active calls finish when you press Ctrl+C
+or click Stop once in PyCharm. This option defaults to `False`.
+
+```python
+from pathlib import Path
+
+from aiojournal import AsyncBatchRunner
+
+runner = AsyncBatchRunner(
+    max_concurrency=10, results_file_path=Path("tasks.csv"),
+    finish_running_tasks_on_interrupt=True
+)
+```
+
+On the first `SIGINT`, the runner skips queued calls, finishes active calls and
+saves their results if a CSV journal is configured. Skipped calls leave no rows.
+The runner then passes the interrupt to the original signal handler, so
+`asyncio.run()` normally raises `KeyboardInterrupt`.
+
+Press Ctrl+C again to interrupt immediately. Forcing the process to quit can
+lose pending results. Signal handling applies to `map()`, `gather()`, and
+`run_one()` on the main thread. Overlapping runs with this option enabled share
+one handler.
+
 ## Example
 
 ```python
