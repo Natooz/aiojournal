@@ -1,12 +1,12 @@
 # aiojournal
 
 [![PyPI version fury.io](https://badge.fury.io/py/aiojournal.svg)](https://pypi.python.org/pypi/aiojournal/)
-[![Python 3.10+](https://img.shields.io/badge/python-≥3.10-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![GitHub CI](https://github.com/Natooz/aiojournal/actions/workflows/tests.yml/badge.svg)](https://github.com/Natooz/aiojournal/actions/workflows/tests.yml)
 [![GitHub license](https://img.shields.io/github/license/Natooz/aiojournal.svg)](https://github.com/Natooz/aiojournal/blob/main/LICENSE)
 [![Downloads](https://static.pepy.tech/badge/aiojournal)](https://pepy.tech/project/aiojournal)
 
-An asynchronous coroutine execution runner with concurrency control and results persistence and resumability.
+An asynchronous coroutine execution runner with concurrency control, results persistence, graceful interruption resumability.
 
 Especially useful when making concurrent API calls while directly saving each request's result, for example when benchmarking LLMs through API or inference engines.
 It is minimal and lightweight, only dependency is [tqdm](https://github.com/tqdm/tqdm).
@@ -15,7 +15,7 @@ It is minimal and lightweight, only dependency is [tqdm](https://github.com/tqdm
 pip install aiojournal
 ```
 
-## Task limits
+## Concurrency limits
 
 Enable at least one limit (time unit is second). All can be combined.
 
@@ -56,6 +56,7 @@ async def main() -> None:
         describe,
         args_list=[{"value": 1}, {"value": 2}, {"value": 3}],
         task_ids=["one", "two", "three"],
+        progress_bar_desc="Processing",
     )
     # {"result": 2, "input": 1, "parity": "odd"}
     # {"result": 4, "input": 2, "parity": "even"}
