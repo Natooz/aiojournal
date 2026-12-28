@@ -41,6 +41,60 @@ async def test_map_preserves_order_and_limits_concurrency(
     assert runner.num_active_count == 0
 
 
+async def test_run_one_timeout_cancels_the_call() -> None:
+    runner = AsyncBatchRunner(max_concurrency=1, task_timeout=0.02)
+    slow_call = asyncio.create_task(asyncio.sleep(1))
+
+    with pytest.raises(asyncio.TimeoutError):
+        await runner.run_one(lambda: slow_call, task_id="slow")
+
+    assert slow_call.cancelled()
+    assert runner.num_active_count == 0
+
+
+async def test_task_timeout_excludes_queue_time_and_records_failure(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runner = AsyncBatchRunner(
+        max_concurrency=1,
+        min_interval_between_task_starts=0.06,
+        task_timeout=0.02,
+        results_file_path=tmp_path / "results.csv",
+    )
+    # The second call waits longer than its timeout before it can start.
+    results = await runner.map(
+        asyncio.sleep,
+        args_list=[{"delay": 1}, {"delay": 0, "result": "done"}],
+        task_ids=["slow", "next"],
+        progress_bar_desc="Batch",
+    )
+
+    assert isinstance(results[0], asyncio.TimeoutError)
+    assert results[1] == "done"
+    assert "2/2" in capsys.readouterr().err
+    slow, following = runner.read_results_csv()
+    assert slow["task_id"] == "slow"
+    assert slow["success"] == "False"
+    assert slow["result"] == ""
+    assert "TimeoutError" in slow["error"]
+    assert following["result"] == "done"
+
+
+async def test_timeout_with_raise_on_failure_skips_queued_calls(tmp_path: Path) -> None:
+    runner = AsyncBatchRunner(
+        max_concurrency=1, task_timeout=0.02, results_file_path=tmp_path / "results.csv"
+    )
+    with pytest.raises(asyncio.TimeoutError):
+        await runner.gather(
+            [{"func": asyncio.sleep, "delay": 1}, {"func": asyncio.sleep, "delay": 0}],
+            task_ids=["slow", "queued"],
+            raise_on_failure=True,
+        )
+
+    assert [row["task_id"] for row in runner.read_results_csv()] == ["slow"]
+    assert runner.num_active_count == 0
+
+
 @pytest.mark.parametrize("max_concurrency", [None, 2])
 @pytest.mark.parametrize(
     (
@@ -603,6 +657,7 @@ def test_requires_at_least_one_limit() -> None:
             max_concurrency=None,
             max_num_task_starts_per_duration=None,
             min_interval_between_task_starts=None,
+            task_timeout=30,
         )
 
 
@@ -619,10 +674,16 @@ def test_requires_at_least_one_limit() -> None:
         ("min_interval_between_task_starts", 0),
         ("min_interval_between_task_starts", -0.01),
         ("min_interval_between_task_starts", float("nan")),
+        ("task_timeout", 0),
+        ("task_timeout", -0.01),
+        ("task_timeout", float("nan")),
+        ("task_timeout", float("inf")),
+        ("task_timeout", True),
+        ("task_timeout", "1"),
     ],
 )
 def test_rejects_invalid_limit(parameter_name: str, invalid_value: object) -> None:
-    arguments: dict[str, Any] = {parameter_name: invalid_value}
+    arguments: dict[str, Any] = {"max_concurrency": 1, parameter_name: invalid_value}
     with pytest.raises(ValueError, match=parameter_name):
         AsyncBatchRunner(**arguments)
 

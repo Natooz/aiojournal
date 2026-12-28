@@ -138,11 +138,12 @@ class AsyncBatchRunner:
         min_interval_between_task_starts: float | None = None,
         results_file_path: Path | None = None,
         finish_running_tasks_on_interrupt: bool = True,
+        task_timeout: float | None = None,
     ) -> None:
         """
         Initialize the runner and its limits.
 
-        Set at least one limit. Each omitted limit defaults to ``None``.
+        Set at least one concurrency or rate limit.
 
         :param max_concurrency: Maximum number of concurrent calls.
         :param max_num_task_starts_per_duration: Pair of ``(max_starts, seconds)``
@@ -156,6 +157,9 @@ class AsyncBatchRunner:
             SIGINT until running tasks finish and save their results. Skip queued calls
             and the remaining running task count.
             A second SIGINT interrupts immediately. (default: ``True``)
+        :param task_timeout: Positive, finite timeout in seconds for each call.
+            The timer starts after queueing and rate limits. Defaults to ``None``
+            (no timeout).
         :raises ValueError: If no limit is set, a limit is invalid, or an existing
             results file has an incompatible header.
         """
@@ -205,13 +209,17 @@ class AsyncBatchRunner:
                 )
                 raise ValueError(message)
 
-        if min_interval_between_task_starts is not None and (
-            type(min_interval_between_task_starts) not in (int, float)
-            or not 0 < min_interval_between_task_starts < inf
+        for parameter_name, seconds in (
+            ("min_interval_between_task_starts", min_interval_between_task_starts),
+            ("task_timeout", task_timeout),
         ):
-            message = "min_interval_between_task_starts must be positive and finite"
-            raise ValueError(message)
+            if seconds is not None and (
+                type(seconds) not in (int, float) or not 0 < seconds < inf
+            ):
+                message = f"{parameter_name} must be positive and finite"
+                raise ValueError(message)
 
+        self.task_timeout = task_timeout
         self.finish_running_tasks_on_interrupt = finish_running_tasks_on_interrupt
         self.max_concurrency = max_concurrency
         self.semaphore = (
@@ -541,6 +549,7 @@ class AsyncBatchRunner:
         :param task_id: Identifier written to the CSV journal.
         :param kwargs: Keyword arguments passed to ``func``.
         :return: The callable's result.
+        :raises asyncio.TimeoutError: If the call exceeds ``task_timeout``.
         :raises Exception: Any exception raised by ``func``.
         """
         async with self._handle_sigint() as interrupt:
@@ -573,7 +582,10 @@ class AsyncBatchRunner:
             self._num_active_calls += 1
 
             try:
-                result = await func(**kwargs)
+                if self.task_timeout is None:
+                    result = await func(**kwargs)
+                else:
+                    result = await asyncio.wait_for(func(**kwargs), self.task_timeout)
                 success = True
                 return result
 
@@ -583,7 +595,8 @@ class AsyncBatchRunner:
                     and not first_task_exception_future.done()
                 ):
                     first_task_exception_future.set_result(exception)
-                error_msg = str(exception)
+                # asyncio.wait_for raises TimeoutError without a message.
+                error_msg = str(exception) or type(exception).__name__
                 with tqdm_asyncio.external_write_mode():
                     logger.info(
                         "%s - Task failed: %s",
