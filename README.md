@@ -8,7 +8,7 @@
 
 An asynchronous coroutine execution runner with concurrency control, results persistence, graceful interruption resumability.
 
-Especially useful when making concurrent API calls while directly saving each request's result, for example when benchmarking LLMs through API or inference engines.
+Especially useful to send API requests while handling rate limits and directly saving each request's result, for example when benchmarking LLMs through API or inference engines.
 It is minimal and lightweight, only dependency is [tqdm](https://github.com/tqdm/tqdm).
 
 ```bash
@@ -19,9 +19,9 @@ pip install aiojournal
 
 Enable at least one limit (time unit is second). All can be combined.
 
-| Parameter | Default | Example                                                              |
-| --- | --- |----------------------------------------------------------------------|
-| `max_concurrency` | `None` | `40` allows up to 40 calls to run at simultaneously.                 |
+| Parameter                          | Default | Example                                                              |
+|------------------------------------| --- |----------------------------------------------------------------------|
+| `max_concurrency`                  | `None` | `40` allows up to 40 calls to run at simultaneously.                 |
 | `max_num_task_starts_per_duration` | `None` | `(100, 60)` at most 100 task starts in any rolling 60-second window. |
 | `min_interval_between_task_starts` | `None` | `0.02` spaces consecutive starts at least 20 ms apart.               |
 
@@ -51,6 +51,7 @@ async def main() -> None:
         results_file_path=Path("tasks.csv"),
         max_num_task_starts_per_duration=(2, 1),
         min_interval_between_task_starts=0.02,
+        task_timeout=30,
     )
     results = await runner.map(
         describe,
@@ -86,5 +87,6 @@ Columns names are inferred from the dictionary returned by the function provided
 `map` method. The function may also return plain text, which in this case will be
 written in a  `result` column.
 
-By default, if a task fails, `map` and `gather` returns/saves it's exception while
-running the rest of the batch. 
+By default, `map` and `gather` return each exception (including timeouts) in the
+failed task's result slot and continue the batch. With `raise_on_failure=True`,
+they skip queued calls, wait for active calls to finish, and raise the first failure.
